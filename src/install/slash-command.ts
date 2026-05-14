@@ -26,7 +26,7 @@ Behavior:
    not do anything else until step 2d succeeds.
 
    a. Use the Bash tool to run:
-      mkdir -p "$HOME/.until" && STAGE=$(mktemp -d "$HOME/.until/tmp.XXXXXX") && echo "STAGE=$STAGE"
+      mkdir -p "$HOME/.until/tmp" && STAGE=$(mktemp -d "$HOME/.until/tmp/XXXXXX") && echo "STAGE=$STAGE"
       Read the printed value after STAGE=; call it <STAGE> in the next steps.
       The directory is created with mode 0700 (user-only).
 
