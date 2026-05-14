@@ -1,0 +1,18 @@
+{
+  "components": [
+    "hook,store"
+  ],
+  "discoveredDate": "2026-05-14",
+  "id": "ISS-001",
+  "impact": "## Symptom\n\nA do-until loop is started via /until, the session is created on disk, but the Stop hook never matches it. The loop sits forever at iteration 1, state=ACTION, claudeSessionId=null, history=[], with only the initial 'created' log entry. The agent does the work entirely outside the loop, often declaring 'done' without ever reporting a verdict.\n\n## Repro\n\nObserved in real test run 2026-05-14:\n- /until invoked with state.cwd captured as /Users/amirshayegh/Developer/CPM/storybloq (a child of where Claude Code's session was rooted)\n- Claude Code's session cwd was /Users/amirshayegh/Developer/CPM\n- Stop hook fired with hook.cwd=/CPM, state.cwd=/CPM/storybloq\n- findSessionByHookCwd(hook.cwd, claudeSessionId) called cwdContains(state.cwd, hook.cwd) which requires state.cwd to be an ancestor of hook.cwd\n- /CPM/storybloq is not an ancestor of /CPM, so no match, hook returns silently\n- The session log has exactly one line ('created'), state revision=1, claudeSessionId=null\n- Agent completed a 240-warning Xcode fix entirely outside the loop, then tried to report and got 'session is in ACTION state, cannot report (expected CHECK)' because no transition ever fired\n\n## Root cause\n\nsrc/state/store.ts:findSessionByHookCwd uses asymmetric cwdContains(state.cwd, hook.cwd). This handles 'session at /repo, hook at /repo/subpkg' (state is ancestor of hook) but NOT 'session at /repo/subpkg, hook at /repo' (hook is ancestor of state). The second case happens whenever the do-until session's cwd drifts below the Claude Code session root, which can happen if a prior bash invocation left process.cwd() in a subdir at the moment /until was invoked.\n\n## Secondary issue: silent failure\n\nWhen the hook fires and finds no matching session, it returns null with no log entry. Diagnosing this required reading the raw state files and logs. Should at minimum log to ~/.until/last-error.log so the next person hitting this can see what happened.\n\n## Proposed fix\n\n1. Change findSessionByHookCwd to use cwdOverlaps (symmetric) instead of cwdContains (asymmetric). cwdOverlaps already exists and is used at /start for collision detection. Sessions whose cwd is either an ancestor OR descendant of the hook cwd should match.\n\n2. Sibling case (state.cwd=/repo/A, hook.cwd=/repo/B) correctly stays unmatched since neither contains the other.\n\n3. Existing claudeSessionId tiebreaker and longest-state.cwd ambiguity check stay as-is.\n\n4. Add a log line in findSessionByHookCwd when there are active sessions on disk but none match the hook cwd. Helps debug future cwd-drift bugs.\n\n5. Add tests in test/store.test.ts covering: hook.cwd is ancestor of state.cwd, hook.cwd equals state.cwd, sibling cwds (must not match).\n\n## Why not fix at /start\n\nCould canonicalize state.cwd at /start to a git-root or similar. Rejected because: (a) inserts a directory-walk side-effect at start, (b) presumes git, (c) less robust than just accepting both directions of overlap at match time.",
+  "location": [
+    "src/state/store.ts:findSessionByHookCwd"
+  ],
+  "phase": null,
+  "relatedTickets": [],
+  "resolution": null,
+  "resolvedDate": null,
+  "severity": "high",
+  "status": "open",
+  "title": "Stop hook silently no-ops when state.cwd is a descendant of hook.cwd (loop never fires)"
+}

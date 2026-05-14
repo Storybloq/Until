@@ -9,6 +9,7 @@ import {
   cwdOverlaps,
   cwdContains,
   appendLog,
+  findSessionByHookCwd,
 } from "../src/state/store.js";
 import type { UntilState } from "../src/state/types.js";
 import { SCHEMA_VERSION } from "../src/state/types.js";
@@ -163,6 +164,66 @@ describe("cwdContains", () => {
 
   it("descendant does not contain ancestor", () => {
     expect(cwdContains("/repo/subpkg", "/repo")).toBe(false);
+  });
+});
+
+describe("findSessionByHookCwd", () => {
+  function makeSession(
+    cwd: string,
+    overrides: Partial<UntilState> = {},
+  ): { state: UntilState; dir: string } {
+    return { state: makeState({ cwd, ...overrides }), dir: `/fake/${cwd}` };
+  }
+
+  it("matches when hook.cwd equals state.cwd", () => {
+    const sessions = [makeSession("/repo")];
+    const result = findSessionByHookCwd("/repo", "claude-1", () => sessions);
+    expect(result).not.toBeNull();
+    expect(result!.state.cwd).toBe("/repo");
+  });
+
+  it("matches when hook.cwd is a descendant of state.cwd (session scoped to parent)", () => {
+    const sessions = [makeSession("/repo")];
+    const result = findSessionByHookCwd("/repo/subpkg", "claude-1", () => sessions);
+    expect(result).not.toBeNull();
+    expect(result!.state.cwd).toBe("/repo");
+  });
+
+  it("matches when hook.cwd is an ancestor of state.cwd (ISS-001: session in subdir)", () => {
+    const sessions = [makeSession("/repo/subpkg")];
+    const result = findSessionByHookCwd("/repo", "claude-1", () => sessions);
+    expect(result).not.toBeNull();
+    expect(result!.state.cwd).toBe("/repo/subpkg");
+  });
+
+  it("does not match sibling cwds", () => {
+    const sessions = [makeSession("/repo/pkgA")];
+    const result = findSessionByHookCwd("/repo/pkgB", "claude-1", () => sessions);
+    expect(result).toBeNull();
+  });
+
+  it("does not match prefix without boundary", () => {
+    const sessions = [makeSession("/repo/app")];
+    const result = findSessionByHookCwd("/repo/application", "claude-1", () => sessions);
+    expect(result).toBeNull();
+  });
+
+  it("matches unclaimed session regardless of claudeSessionId", () => {
+    const sessions = [makeSession("/repo", { claudeSessionId: null })];
+    const result = findSessionByHookCwd("/repo", "any-claude-id", () => sessions);
+    expect(result).not.toBeNull();
+  });
+
+  it("rejects claimed session when claudeSessionId differs", () => {
+    const sessions = [makeSession("/repo", { claudeSessionId: "claude-A" })];
+    const result = findSessionByHookCwd("/repo", "claude-B", () => sessions);
+    expect(result).toBeNull();
+  });
+
+  it("filters out terminal sessions", () => {
+    const sessions = [makeSession("/repo", { state: "DONE", sessionId: "term-1" })];
+    const result = findSessionByHookCwd("/repo", "claude-1", () => sessions);
+    expect(result).toBeNull();
   });
 });
 

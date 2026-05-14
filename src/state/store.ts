@@ -263,13 +263,17 @@ export function findActiveSessionsByCwdOverlap(
 export function findSessionByHookCwd(
   cwd: string,
   claudeSessionId: string,
+  sessionScanner: () => Array<{ state: UntilState; dir: string }> = scanSessions,
 ): { state: UntilState; dir: string } | null {
-  const active = scanSessions().filter(
-    (s) => ACTIVE_STATES.has(s.state.state) && cwdContains(s.state.cwd, cwd),
+  const active = sessionScanner().filter(
+    (s) => ACTIVE_STATES.has(s.state.state) && cwdOverlaps(s.state.cwd, cwd),
   );
 
   if (active.length === 0) return null;
 
+  // Longest state.cwd wins. Safe because /start rejects overlapping active
+  // sessions via cwdOverlaps, so we can never have two active sessions where
+  // one is an ancestor of the other.
   active.sort((a, b) => b.state.cwd.length - a.state.cwd.length);
 
   if (
