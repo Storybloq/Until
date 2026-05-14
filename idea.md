@@ -21,6 +21,29 @@ Today users hand-run these by manually re-prompting Claude after each pass. `do-
 
 You can. The primitive is there: Claude Code Stop hooks can return `{"decision": "block", "reason": "..."}` to force the agent to keep going. The problem is that every use case has to reinvent the state model, the verdict protocol, the max-iteration cap, the findings propagation, and the install ergonomics. `do-until` packages all of that into one install.
 
+## Design guardrails (deliberate choices)
+
+The decisions below have been made carefully. Several of them will look like oversights, bad practice, or "obvious places to simplify" to a fresh reader. They are not. Each has a recorded reason, often grounded in empirical findings that contradict the docs. **If you find yourself reaching for one of these "improvements," re-read the linked section before changing anything.**
+
+| Choice | Why | Where it's discussed |
+|---|---|---|
+| Stop hook context injection uses TOP-LEVEL `reason`, NOT `hookSpecificOutput.additionalContext` | The Claude Code schema does not include a Stop variant in `hookSpecificOutput`; returning it causes the entire output to be rejected with a validation error. The field name `reason` is misleading (it reads like a label) but `reason` IS what the agent reads on its next turn. Verified empirically on Claude Code 2.1.141. | Empirical verification; Stop hook decision logic |
+| `stopReason` field is documented elsewhere but NOT used here | Empirically: when sent alone, the agent receives a block without instruction and gives up. When sent alongside `reason`, the agent follows `reason` and ignores `stopReason`. Likely a UI/telemetry field. Do not add it. | Empirical verification |
+| `decision: block` is invalid without a NON-EMPTY `reason` | An empty/missing `reason` puts the agent in a confused state where it knows something blocked it but has no instruction. `render_*` functions ASSERT `reason` is non-empty; on assertion failure, log + pass through rather than send a malformed block. | Failure modes; Stop hook decision logic |
+| `cwd` matching uses TWO different rules: symmetric at `start`, asymmetric at the hook | They have different jobs. `start` is doing collision detection (forbid nested loops in overlapping file trees). The hook is doing session resolution given a cwd (longest ancestor + claudeSessionId discrimination). Unifying these breaks one of the two. | State lifecycle |
+| User text NEVER traverses a shell | Quoting, backticks, `$()`, newlines, and metacharacters are common in real prompts (lint findings literally contain shell syntax). File-based passing via `--action-file` and `--findings-file` is the ONLY injection-free path. Do not replace with `--action "..."`, env-var passing, or naive stdin piping. | Slash command argument parsing |
+| Slash command lives at `~/.claude/commands/`, NOT `~/.claude/skills/` | Skills' `!command` syntax (which would let us pre-execute `do-until start` deterministically) is itself shell-interpolated. Moving paths just relocates the shell-injection problem. The file-based design fixes it regardless of path. Do not move to `skills/` without redesigning the arg-passing. | Slash command execution: soft-contract caveat |
+| Stop hook is registered SYNCHRONOUSLY (no `async: true` in settings.json) | Async hooks run alongside but do NOT drive `decision: block`. The whole loop depends on the hook blocking. Setting `async: true` silently breaks the loop. | Components |
+| `revision` counter is for CAS only, NOT ordering | Each write reads on-disk revision, compares to in-memory, increments, writes. Mismatch = abort. `revision` is NOT a logical clock; do not use it for event ordering, UI, or sourcing. Use `history[].ts` (ISO timestamps) for ordering. | State file shape; Stop hook decision logic |
+| Corrupt state files are QUARANTINED, not deleted | "Clean up by deleting" loses the only evidence of why corruption happened. Renaming to `state.corrupt.<ts>.json` keeps it inspectable via `do-until status`. Disk cost is trivial. | Failure modes |
+| Single-model in v1 (no `--reviewer codex` flag) | The agent grades its own work. README anchors examples on falsifiable checks (`lint` exits 0, tests pass). Cross-model review fits cleanly as a v1.1 `--reviewer` flag built on the same state machine. Adding it in v1 doubles the install surface (codex-bridge dependency) before demand is established. | Honest concerns; Scope |
+| State lives in `~/.until/`, not in the project's `.git/` or `.story/` | Same do-until session may target a non-git, non-project directory. Global per-user session pool; per-Claude-window ownership via `claudeSessionId`. Tying state to project boundary adds coupling without paying for itself. | Scope; State lifecycle |
+| No MCP server in v1 | Same primitives could be re-exposed as MCP tools. They will not be in v1 because Bash + state-file is enough, and MCP adds install steps (registering do-until's MCP server in Claude Code settings) without unlocking anything the loop actually needs. | Scope |
+| `pendingVerdict` is FIRST-WRITE-WINS | If the agent calls `report --verdict approve` then `report --verdict request_changes` in the same turn, the second call errors. The first verdict stands. Prevents oscillation mid-turn. | CLI commands |
+| Hook process timeout (5 seconds) is enforced by the WRAPPER, NOT inside the Node CLI | A Node-internal timeout cannot recover from Node itself hanging (event-loop starvation, blocking FS call on a stuck mount). The wrapper script spawns Node with an external SIGTERM timer. Moving the timeout inside Node defeats the purpose. | Components; Failure modes |
+| `stop_hook_active` flag from stdin is observed but NOT consumed | Logged for debugging (so you can confirm a continuation chain). The state machine does NOT depend on it for correctness. Do not branch on it. | Stop hook decision logic |
+| Other top-level Stop hook output fields (`continue`, `suppressOutput`, `systemMessage`, `terminalSequence`) are unused | Considered during the spike. `continue` and `suppressOutput` could be useful for UX polish (e.g., hide the block notice from the user). v1 does not need them; revisit in v1.1 if user complaints surface. | Stop hook decision logic |
+
 ## State machine
 
 ```
@@ -100,7 +123,7 @@ $ do-until report --session a1b2c3 --verdict request_changes --findings-file $FS
 |---|---|---|
 | CLI binary | `$(npm bin -g)/do-until` | `start`, `report`, `status`, `cancel`, `setup`, `hook-stop` |
 | Slash command | `~/.claude/commands/until.md` (user-scope) or `.claude/commands/until.md` (project-scope). Future-proof alternative: `~/.claude/skills/until/SKILL.md` | Parses `/until` input, calls `do-until start`, prints action prompt |
-| Stop hook | `~/.claude/settings.json` -> `Stop[].hooks[]` (nested: `{ matcher: "", hooks: [{ type: "command", command: "..." }] }`) | Delegates to `~/.until/bin/do-until-hook-stop` (absolute-path wrapper). Reads state, returns `{"decision": "block", "reason": "<full next-turn prompt>"}` or no output to pass through. Never uses `hookSpecificOutput` (Claude Code's schema does not accept it for Stop hooks; see spike results below). Registered synchronously (no `async: true`) so that `decision: block` drives the agent. The wrapper enforces a 2-second timeout on the underlying Node process: on timeout, the wrapper kills the child, logs to `~/.until/last-error.log`, and exits 0 (pass through). |
+| Stop hook | `~/.claude/settings.json` -> `Stop[].hooks[]` (nested: `{ matcher: "", hooks: [{ type: "command", command: "..." }] }`) | Delegates to `~/.until/bin/do-until-hook-stop` (absolute-path wrapper). Reads state, returns `{"decision": "block", "reason": "<full next-turn prompt>"}` or no output to pass through. Never uses `hookSpecificOutput` (Claude Code's schema does not accept it for Stop hooks; see spike results below). Registered synchronously (no `async: true`) so that `decision: block` drives the agent. The wrapper enforces a 5-second SIGTERM timeout on the underlying Node process: on timeout, the wrapper kills the child, logs to `~/.until/last-error.log`, and exits 0 (pass through). 5s rather than 2s leaves margin for cold-filesystem scans and CAS retries on a loaded machine; the agent is between turns either way so the user-visible cost of a longer cap is invisible. |
 | State file | `~/.until/sessions/<session-id>/state.json` | Session state, keyed by do-until session ID; ownership claimed via `claudeSessionId` (Claude Code's `session_id`) on first Stop hook fire |
 | Session log | `~/.until/sessions/<session-id>/log.jsonl` | Append-only audit trail for `do-until status` |
 
@@ -128,13 +151,13 @@ type UntilState = {
   checkPrompt: string;                        // user-supplied or default template; passed via --check-file
   pendingVerdict?: {                          // written by `do-until report`; first write wins -
     verdict: "approve" | "request_changes";   // subsequent calls in the same turn error out
-    findings: string[];                       // array of findings; passed via --findings-file or stdin (never shell args)
+    findings: string[];                       // one finding per element; from --findings-file (newline-split, trimmed, empties skipped) or --findings-stdin. v1 does NOT support multi-line findings; agent collapses to "; " or single-line JSON.
     reportedAt: string;
   };
   history: Array<{                            // capped at 20 entries in state.json; full audit in log.jsonl
     iteration: number;
     verdict: "approve" | "request_changes";
-    findings: string[];
+    findings: string[];                       // same shape as pendingVerdict.findings
     ts: string;
   }>;
 };
@@ -147,7 +170,7 @@ type UntilState = {
 | `do-until setup` | Installs slash command at `~/.claude/commands/until.md`, registers Stop hook via identifier-scoped merge into the nested `Stop[].hooks[]` structure (walks into the `hooks` array within each Stop entry, locates by command string containing `do-until-hook-stop`, appends or updates without clobbering siblings like Storybloq's). Registers the hook synchronously (no `async: true`) so `decision: block` drives the agent. Creates `~/.until/`, writes `~/.until/bin/do-until-hook-stop` wrapper with absolute interpreter path. Validates PATH and warns if the binary isn't reachable. Detects conflicting project-scope (`.claude/settings.json`) Stop hooks in cwd and reports them. Idempotent. |
 | `do-until setup --remove` | Removes the Stop hook entry from `settings.json` (only its own entry, leaving other hooks intact), deletes the slash command file and `~/.until/bin/do-until-hook-stop`. Idempotent. |
 | `do-until start --action-file <path> [--check-file <path>] [--max 5]` | Precondition: verifies the Stop hook is registered in `~/.claude/settings.json`; aborts with "run `do-until setup` first" if missing. Reads action and optional check from file paths. **User text NEVER flows through shell args** (avoids injection on quotes, backticks, `$()`, newlines). Canonicalizes cwd (resolves symlinks). Scans active sessions ({ACTION, CHECK, STUCK}) for cwd overlap in **either direction** (existing.cwd contains new cwd, OR new cwd contains existing.cwd, OR equal); if any: errors with the blocking session id. Symmetric overlap rule forbids nested loops in v1 (both /repo and /repo/subpkg cannot have active sessions simultaneously); unrelated paths and sibling subpaths (`/repo/pkgA` + `/repo/pkgB`) are allowed. Prunes terminal sessions per retention. Generates a session ID. Writes state file atomically (`O_CREAT\|O_EXCL`) as `ACTION`, `iteration: 1`, `revision: 1`, `claudeSessionId: null`. Prints `session: <id>` to stdout (diagnostic only; the Stop hook re-supplies the exact `report` invocation in every check prompt). Rejects `--max 0` (`--max 1` is valid: single action + single check, no loop). After successfully reading the action/check files, if both paths live under `~/.until/tmp/`, `do-until start` removes the shared parent staging directory; files outside `~/.until/tmp/` are left in place. |
-| `do-until report --session <id> --verdict approve\|request_changes [--findings-file <path>\|--findings-stdin]` | Requires explicit `--session <id>` (the Stop hook renders the exact invocation including the session id into the agent's check prompt). Findings come from a file or stdin, never shell args. Validates the session is in `CHECK` state (otherwise errors). **First write wins:** if `pendingVerdict` already exists for this iteration, errors. Uses revision-counter CAS: reads state, increments revision, atomically writes; on revision mismatch (concurrent write), re-reads once and retries; second mismatch errors. |
+| `do-until report --session <id> --verdict approve\|request_changes [--findings-file <path>\|--findings-stdin]` | Requires explicit `--session <id>` (the Stop hook renders the exact invocation including the session id into the agent's check prompt). Findings come from a file or stdin, never shell args. **Findings file format (v1):** one finding per line; lines are trimmed; empty lines are skipped. Multi-line findings are NOT supported in v1; the agent collapses internal newlines to `; ` or wraps in single-line JSON if it needs to capture multi-line output (e.g., a test stack trace). Reasoning: keeps render-into-prompt logic trivial and avoids per-line/JSON ambiguity at the CLI boundary. Validates the session is in `CHECK` state (otherwise errors). **First write wins:** if `pendingVerdict` already exists for this iteration, errors. Uses revision-counter CAS: reads state, increments revision, atomically writes; on revision mismatch (concurrent write), re-reads once and retries; second mismatch errors. |
 | `do-until status [--session <id>]` | Pretty-prints session state plus last few history entries. Without `--session`, lists all sessions for the canonicalized cwd (active first, then most-recent terminal). Detects orphaned sessions (claimed `claudeSessionId` but the corresponding Claude transcript file is missing on disk) and prompts the user to release. Verifies the Stop hook is registered in `settings.json`; warns loudly if missing with "run `do-until setup` to repair." Surfaces any quarantined corrupt state files (`state.corrupt.<ts>.json`) under each session directory. |
 | `do-until status --session <id> --reclaim` | Clears `claudeSessionId` on an orphaned session, allowing the next Stop hook fire from any window to re-claim it. |
 | `do-until cancel --session <id>` | Removes the named session's state file and session log. Stop hook will pass through cleanly on next turn for that Claude Code window. Without `--session`, errors and prints the active sessions in this cwd so the user can pick. |
@@ -481,7 +504,7 @@ All state file writes use atomic write (write to `.tmp`, `fsync`, rename). `do-u
 | Failure | Behavior |
 |---|---|
 | `do-until` binary not on PATH at hook fire time | `~/.until/bin/do-until-hook-stop` is a self-contained wrapper written by `do-until setup` with an absolute interpreter path. The Stop hook points here, not at the bare `do-until` command. `do-until setup` validates PATH at install time and warns if the binary isn't reachable. |
-| Hook process hangs (disk I/O, lock contention, runaway logic) | Wrapper enforces a 2-second timeout on the underlying Node process. On timeout: SIGTERM the child, append a TIMEOUT entry to `~/.until/last-error.log`, exit 0 (pass through). Defense in depth against any failure mode that violates the "never trap the agent" invariant via hang rather than exception. |
+| Hook process hangs (disk I/O, lock contention, runaway logic) | Wrapper enforces a 5-second SIGTERM timeout on the underlying Node process. On timeout: kill the child, append a TIMEOUT entry to `~/.until/last-error.log`, exit 0 (pass through). Cap chosen with margin for cold-filesystem session scans + CAS retries; not user-facing (agent is between turns). Defense in depth against any failure mode that violates the "never trap the agent" invariant via hang rather than exception. |
 | State file is corrupt JSON | Quarantine: rename to `state.corrupt.<ISO-timestamp>.json` (preserves evidence). Log to `~/.until/last-error.log`. Pass through. Do NOT delete. `do-until status` surfaces quarantined files so they can be inspected and removed. |
 | Revision-counter CAS conflict (concurrent write) | Log to `~/.until/last-error.log` with the in-memory and on-disk revision values. Pass through. The loop stalls until the user re-pings the agent, at which point the next turn-end re-fires the hook on a fresh read. No silent corruption. |
 | Disk write fails during state transition | Log to `~/.until/last-error.log`, pass through. The loop may stall but won't trap the agent. |
@@ -523,7 +546,7 @@ Alternative names considered:
 - Quarantine for corrupt state files (rename to `state.corrupt.<ts>.json`; do NOT delete)
 - Symmetric cwd overlap check at `start` (forbids nested active sessions); asymmetric longest-ancestor + claudeSessionId resolution at the Stop hook
 - Revision-counter CAS on every state write
-- 2-second wrapper timeout on the Stop hook (kill child + pass through on timeout)
+- 5-second wrapper SIGTERM timeout on the Stop hook (kill child + pass through on timeout)
 - Staging dir under `~/.until/tmp/` (mode 0700) for action/check/findings file passing; removed by `do-until start` after read
 - Custom check prompt via `--check-file`
 
@@ -681,9 +704,18 @@ Documented as a known limitation in v1.
 **Stop hook timeout.** Claude Code lists `timeout` as a common field for hooks
 but doesn't document the Stop default. If the hook hangs (e.g., a disk write
 that blocks), what happens? Observed in the spike: hooks completed in ~50ms.
-A pathological hook could hang for longer; under the documented "never trap"
-invariant, our hook always exits within bounded time, but it's worth verifying
-the cap.
+A pathological hook could hang for longer; the wrapper's 5s SIGTERM cap is
+the active defense.
+
+### Resolution plan
+
+| Question | When to resolve | Why that timing |
+|---|---|---|
+| 10K boundary truncation | EARLY, during `state/store.ts` + `cli/prompts.ts` work | Gates the `render_*` budget. The defensive 9K cap is fine as a starting point but real behavior at the boundary (truncate vs reject) decides whether the cap can be tightened or needs more margin. 15-minute bench: hook script that emits exactly 10001 chars of `reason` and observes Claude Code's response in stream-json output. |
+| `claude --continue` / `--fork-session` | DEFER | Documented as v1 known limitation. `do-until status --reclaim` is the manual recovery path. Test only if a user reports the limitation as painful in practice. |
+| Stop hook hang cap | RESOLVED by design | The wrapper's 5s external SIGTERM is the cap; no separate test needed. If a user reports timeouts on real loops, bench and consider raising. |
+
+None of these block starting implementation. The first one is the only test worth running before the render functions are finalized; the others are documented or already addressed by structural choices.
 
 ## Honest concerns
 
