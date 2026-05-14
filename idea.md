@@ -83,8 +83,8 @@ The decisions below have been made carefully. Several of them will look like ove
 $ /until "Fix all lint warnings"
 
 (slash command body runs; agent's first tool calls:)
-  Bash  mkdir -p "$HOME/.until" && STAGE=$(mktemp -d "$HOME/.until/tmp.XXXXXX")
-  -> STAGE=/Users/foo/.until/tmp.abc123      (mode 0700; user-only)
+  Bash  mkdir -p "$HOME/.until/tmp" && STAGE=$(mktemp -d "$HOME/.until/tmp/XXXXXX")
+  -> STAGE=/Users/foo/.until/tmp/abc123      (mode 0700; user-only)
   Write $STAGE/action.txt -> "Fix all lint warnings"
   Write $STAGE/check.txt  -> <default check prompt>
   Bash  do-until start --action-file $STAGE/action.txt \
@@ -170,7 +170,7 @@ type UntilState = {
 | `do-until setup` | Installs slash command at `~/.claude/commands/until.md`, registers Stop hook via identifier-scoped merge into the nested `Stop[].hooks[]` structure (walks into the `hooks` array within each Stop entry, locates by command string containing `do-until-hook-stop`, appends or updates without clobbering siblings like Storybloq's). Registers the hook synchronously (no `async: true`) so `decision: block` drives the agent. Creates `~/.until/`, writes `~/.until/bin/do-until-hook-stop` wrapper with absolute interpreter path. Validates PATH and warns if the binary isn't reachable. Detects conflicting project-scope (`.claude/settings.json`) Stop hooks in cwd and reports them. Idempotent. |
 | `do-until setup --remove` | Removes the Stop hook entry from `settings.json` (only its own entry, leaving other hooks intact), deletes the slash command file and `~/.until/bin/do-until-hook-stop`. Idempotent. |
 | `do-until start --action-file <path> [--check-file <path>] [--max 5]` | Precondition: verifies the Stop hook is registered in `~/.claude/settings.json`; aborts with "run `do-until setup` first" if missing. Reads action and optional check from file paths. **User text NEVER flows through shell args** (avoids injection on quotes, backticks, `$()`, newlines). Canonicalizes cwd (resolves symlinks). Scans active sessions ({ACTION, CHECK, STUCK}) for cwd overlap in **either direction** (existing.cwd contains new cwd, OR new cwd contains existing.cwd, OR equal); if any: errors with the blocking session id. Symmetric overlap rule forbids nested loops in v1 (both /repo and /repo/subpkg cannot have active sessions simultaneously); unrelated paths and sibling subpaths (`/repo/pkgA` + `/repo/pkgB`) are allowed. Prunes terminal sessions per retention. Generates a session ID. Writes state file atomically (`O_CREAT\|O_EXCL`) as `ACTION`, `iteration: 1`, `revision: 1`, `claudeSessionId: null`. Prints `session: <id>` to stdout (diagnostic only; the Stop hook re-supplies the exact `report` invocation in every check prompt). Rejects `--max 0` (`--max 1` is valid: single action + single check, no loop). After successfully reading the action/check files, if both paths live under `~/.until/tmp/`, `do-until start` removes the shared parent staging directory; files outside `~/.until/tmp/` are left in place. |
-| `do-until report --session <id> --verdict approve\|request_changes [--findings-file <path>\|--findings-stdin]` | Requires explicit `--session <id>` (the Stop hook renders the exact invocation including the session id into the agent's check prompt). Findings come from a file or stdin, never shell args. **Findings file format (v1):** one finding per line; lines are trimmed; empty lines are skipped. Multi-line findings are NOT supported in v1; the agent collapses internal newlines to `; ` or wraps in single-line JSON if it needs to capture multi-line output (e.g., a test stack trace). Reasoning: keeps render-into-prompt logic trivial and avoids per-line/JSON ambiguity at the CLI boundary. Validates the session is in `CHECK` state (otherwise errors). **First write wins:** if `pendingVerdict` already exists for this iteration, errors. Uses revision-counter CAS: reads state, increments revision, atomically writes; on revision mismatch (concurrent write), re-reads once and retries; second mismatch errors. |
+| `do-until report --session <id> --verdict approve\|request_changes [--findings-file <path>\|--findings-stdin]` | Requires explicit `--session <id>` (the Stop hook renders the exact invocation including the session id into the agent's check prompt). Findings come from a file or stdin, never shell args. **Findings file format (v1):** one finding per line; lines are trimmed; empty lines are skipped. Multi-line findings are NOT supported in v1; the agent collapses internal newlines to `; ` or wraps in single-line JSON if it needs to capture multi-line output (e.g., a test stack trace). Reasoning: keeps render-into-prompt logic trivial and avoids per-line/JSON ambiguity at the CLI boundary. Validates the session is in `CHECK` state (otherwise errors). **First write wins:** if `pendingVerdict` already exists for this iteration, errors. Uses revision-counter CAS: reads state, compares revision, increments, atomically writes; on revision mismatch (concurrent write), throws immediately. No retry — revisions are monotonic, so a second read cannot recover a stale in-memory revision. |
 | `do-until status [--session <id>]` | Pretty-prints session state plus last few history entries. Without `--session`, lists all sessions for the canonicalized cwd (active first, then most-recent terminal). Detects orphaned sessions (claimed `claudeSessionId` but the corresponding Claude transcript file is missing on disk) and prompts the user to release. Verifies the Stop hook is registered in `settings.json`; warns loudly if missing with "run `do-until setup` to repair." Surfaces any quarantined corrupt state files (`state.corrupt.<ts>.json`) under each session directory. |
 | `do-until status --session <id> --reclaim` | Clears `claudeSessionId` on an orphaned session, allowing the next Stop hook fire from any window to re-claim it. |
 | `do-until cancel --session <id>` | Removes the named session's state file and session log. Stop hook will pass through cleanly on next turn for that Claude Code window. Without `--session`, errors and prints the active sessions in this cwd so the user can pick. |
@@ -348,10 +348,11 @@ On every Stop hook fire:
   #   bump_revision_and_write(state) =
   #     1. Read on-disk state.json
   #     2. If on-disk revision != memory-loaded revision, CAS conflict:
-  #        log to ~/.until/last-error.log, pass through (agent stops).
-  #        User can re-trigger by manually pinging the agent.
+  #        log to ~/.until/last-error.log, throw. Caller (hook-stop)
+  #        catches, logs, and passes through. No retry — revisions are
+  #        monotonic, so a re-read cannot recover a stale in-memory value.
   #     3. state.revision += 1; state.updatedAt = now()
-  #     4. Write state.json.tmp, fsync, rename atomically.
+  #     4. Write state.json.tmp, fdatasync, rename atomically.
   #
   # Corrupt state file (JSON parse fails):
   #   Quarantine: rename to state.corrupt.<ISO-timestamp>.json (preserves evidence).
@@ -512,7 +513,7 @@ All state file writes use atomic write (write to `.tmp`, `fsync`, rename). `do-u
 | `decision: block` returned with empty or missing `reason` | The agent gets stuck in a confused state ("a hook blocked me but didn't tell me what to do") and may give up. Render functions ASSERT `reason` is non-empty and at least ~50 chars; on assertion failure, log and pass through rather than block. |
 | `do-until report` called but no matching session or wrong state | Exit non-zero with a clear error message to stderr (e.g., "session <id> not found", "session is in DONE state, cannot report"). Agent sees the error output and can adjust. |
 | `do-until hook-stop` itself throws | The wrapper catches top-level exceptions, logs to `~/.until/last-error.log`, and exits 0 (pass through). |
-| Schema version mismatch | CLI commands that read state files error with: "state file was created by do-until version <X>; current is <Y>. Run `do-until cancel --session <id>` to clear it." Migration is not provided in v1. |
+| Schema version mismatch | State file is quarantined (same as corrupt JSON) and a specific message is logged: "file has vX, current is vY. Run cancel to clear it." The session becomes invisible to the hook (pass through) and to `do-until status` until the quarantined file is inspected. Migration is not provided in v1. |
 | Same-cwd path-boundary tie (two sessions with identical canonicalized cwds) | Should not happen if `start` enforces "no active session in this cwd" correctly. If it does (race during start), log + pass through. User recovers via `do-until status` and `do-until cancel --session <id>`. |
 
 ## Naming
