@@ -6,7 +6,7 @@ const ACTION_BUDGET = 800;
 const CHECK_BUDGET = 1500;
 const META_BUDGET = 150;
 const REPORT_BUDGET = 250;
-const FINDINGS_BUDGET = BUDGET - PREAMBLE_BUDGET - ACTION_BUDGET - CHECK_BUDGET - META_BUDGET - REPORT_BUDGET;
+const ACTION_FINDINGS_BUDGET = BUDGET - PREAMBLE_BUDGET - ACTION_BUDGET - META_BUDGET;
 
 function truncate(text: string, max: number): string {
   if (text.length <= max) return text;
@@ -69,7 +69,7 @@ export function renderCheckReminder(state: UntilState): string {
 export function renderActionPromptWithFindings(state: UntilState): string {
   const lastHistory = state.history[state.history.length - 1];
   const findings = lastHistory?.findings ?? [];
-  const findingsText = formatFindings(findings, FINDINGS_BUDGET, state.sessionId);
+  const findingsText = formatFindings(findings, ACTION_FINDINGS_BUDGET, state.sessionId);
 
   const parts: string[] = [
     `[do-until] iteration ${state.iteration}/${state.maxIterations}. The goal: ${truncate(state.actionPrompt, ACTION_BUDGET)}. Address these findings:`,

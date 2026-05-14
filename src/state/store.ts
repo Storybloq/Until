@@ -87,6 +87,14 @@ export function readState(dir: string): UntilState | null {
 
   const result = UntilStateSchema.safeParse(parsed);
   if (!result.success) {
+    const obj = parsed as Record<string, unknown>;
+    if (typeof obj.schemaVersion === "number" && obj.schemaVersion !== SCHEMA_VERSION) {
+      logError(
+        `Schema mismatch in ${path}: file has v${obj.schemaVersion}, current is v${SCHEMA_VERSION}. ` +
+        `Run "do-until cancel --session <id>" to clear it.`,
+      );
+    }
+    quarantine(dir, `Zod validation failed: ${result.error.issues.map((i) => i.message).join("; ")}`);
     return null;
   }
   return result.data;
@@ -145,17 +153,12 @@ export function writeStateCAS(
     throw new Error(`CAS failed: state file missing in ${dir}`);
   }
   if (onDisk.revision !== state.revision) {
-    // Retry once
-    const retry = readState(dir);
-    if (!retry || retry.revision !== state.revision) {
-      const diskRev = retry?.revision ?? onDisk.revision;
-      logError(
-        `CAS conflict in ${dir}: memory=${state.revision} disk=${diskRev}`,
-      );
-      throw new Error(
-        `CAS conflict: expected revision ${state.revision}, found ${diskRev}`,
-      );
-    }
+    logError(
+      `CAS conflict in ${dir}: memory=${state.revision} disk=${onDisk.revision}`,
+    );
+    throw new Error(
+      `CAS conflict: expected revision ${state.revision}, found ${onDisk.revision}`,
+    );
   }
   return writeStateAtomic(dir, state);
 }
@@ -210,6 +213,7 @@ export function createSession(opts: CreateSessionOpts): UntilState {
   try {
     const content = JSON.stringify({ ...state, revision: 1 }, null, 2) + "\n";
     writeFileSync(fd, content, "utf-8");
+    fdatasyncSync(fd);
   } finally {
     closeSync(fd);
   }

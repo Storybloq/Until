@@ -62,6 +62,12 @@ export function handleHookStop(): void {
   let { state } = match;
   const { dir } = match;
 
+  appendLog(dir, {
+    type: "hook_fire",
+    stop_hook_active: input.stop_hook_active ?? false,
+    iteration: state.iteration,
+  });
+
   if (state.claudeSessionId === null) {
     try {
       state = writeStateCAS(dir, { ...state, claudeSessionId });

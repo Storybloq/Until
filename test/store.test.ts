@@ -66,10 +66,13 @@ describe("readState", () => {
     expect(quarantined.length).toBe(1);
   });
 
-  it("returns null for wrong schema version", () => {
+  it("returns null and quarantines for wrong schema version", () => {
     const state = makeState({ schemaVersion: 999 as any });
     writeFileSync(join(dir, "state.json"), JSON.stringify(state), "utf-8");
     expect(readState(dir)).toBeNull();
+    expect(existsSync(join(dir, "state.json"))).toBe(false);
+    const quarantined = readdirSync(dir).filter((f) => f.startsWith("state.corrupt."));
+    expect(quarantined.length).toBe(1);
   });
 
   it("reads valid state", () => {
