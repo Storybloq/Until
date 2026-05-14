@@ -1,0 +1,10 @@
+# codex-bridge per-machine state
+reviews.db
+
+# macOS
+.DS_Store
+
+# Node (future-proofing)
+node_modules/
+dist/
+*.log
